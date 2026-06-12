@@ -1,0 +1,88 @@
+name: Render walkthrough video
+
+on:
+  # Fired by Salesforce (Apex callout) with the document's ContentVersion Id
+  repository_dispatch:
+    types: [render-video]
+  # Manual runs from the Actions tab (for testing)
+  workflow_dispatch:
+    inputs:
+      content_version_id:
+        description: "Salesforce ContentVersion Id of the source document"
+        required: false
+      record_id:
+        description: "Record to attach the finished video to (optional)"
+        required: false
+      title:
+        description: "Video title"
+        default: "Product Walkthrough"
+
+concurrency:
+  group: render-${{ github.event.client_payload.content_version_id || github.event.inputs.content_version_id || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      SF_INSTANCE_URL: ${{ secrets.SF_INSTANCE_URL }}
+      SF_CLIENT_ID: ${{ secrets.SF_CLIENT_ID }}
+      SF_CLIENT_SECRET: ${{ secrets.SF_CLIENT_SECRET }}
+      CVID: ${{ github.event.client_payload.content_version_id || github.event.inputs.content_version_id }}
+      RECORD_ID: ${{ github.event.client_payload.record_id || github.event.inputs.record_id }}
+      VIDEO_TITLE: ${{ github.event.client_payload.title || github.event.inputs.title || 'Product Walkthrough' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: video/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          pip install -r pipeline/requirements.txt
+          npm ci --prefix video
+
+      - name: Fetch document from Salesforce
+        id: fetch
+        run: |
+          if [ -n "$CVID" ]; then
+            DOC=$(python3 pipeline/sf_io.py download --content-version-id "$CVID" --out input_doc | tail -1)
+          else
+            DOC=samples/FlowDesk.docx
+            pip install python-docx pillow
+            python3 pipeline/make_sample_doc.py
+          fi
+          echo "doc=$DOC" >> "$GITHUB_OUTPUT"
+
+      - name: Generate scenes, voiceover and captions
+        run: python3 pipeline/run.py "${{ steps.fetch.outputs.doc }}" --tts edge
+
+      - name: Render video
+        run: |
+          cd video
+          npx remotion render src/index.ts Walkthrough out/walkthrough.mp4 \
+            --props=../work/props.json --concurrency=100%
+
+      - name: Upload video back to Salesforce
+        if: env.CVID != ''
+        run: |
+          ARGS=(--file video/out/walkthrough.mp4 --title "$VIDEO_TITLE")
+          if [ -n "$RECORD_ID" ]; then ARGS+=(--record-id "$RECORD_ID"); fi
+          python3 pipeline/sf_io.py upload "${ARGS[@]}"
+
+      - name: Keep video as workflow artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough
+          path: video/out/walkthrough.mp4
+          retention-days: 7

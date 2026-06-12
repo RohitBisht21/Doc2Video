@@ -1,0 +1,11 @@
+node_modules/
+video/node_modules/
+video/build/
+video/bundle/
+video/out/
+video/public/audio/
+video/public/images/
+video/public/music.mp3
+work/
+__pycache__/
+*.pyc
